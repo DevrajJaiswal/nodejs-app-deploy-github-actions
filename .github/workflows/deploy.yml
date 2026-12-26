@@ -1,0 +1,160 @@
+name: Deploy to EC2
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  APP_DIR: /var/www/nodejs-app-deployed-using-ci-cd # change to your folder on the server
+  APP_NAME: nodejs-app # PM2 process name
+
+jobs:
+  build:
+    name: Package Application
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies (sanity check)
+        run: npm ci
+
+      - name: Create deployment package (without node_modules)
+        run: |
+          mkdir -p deploy
+          cp index.js package.json package-lock.json deploy/
+          # If you add more folders later (routes, controllers...), copy them too:
+          # cp -r routes controllers models deploy/
+          tar -czf deploy.tar.gz -C deploy .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-package
+          path: deploy.tar.gz
+          retention-days: 1
+
+  deploy:
+    name: Deploy to EC2
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: deployment-package
+
+      - name: Deploy to EC2 via SSH
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          echo "$SSH_PRIVATE_KEY" > private_key.pem
+          chmod 600 private_key.pem
+
+          scp -i private_key.pem -o StrictHostKeyChecking=no \
+            deploy.tar.gz ${EC2_USERNAME}@${EC2_HOST}:/tmp/
+
+          ssh -i private_key.pem -o StrictHostKeyChecking=no \
+            ${EC2_USERNAME}@${EC2_HOST} \
+            "APP_DIR=${APP_DIR} APP_NAME=${APP_NAME} bash -s" << 'EOF'
+
+            # Load node/npm/pm2 if installed through nvm
+            export NVM_DIR="$HOME/.nvm"
+            [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+
+            sudo mkdir -p $APP_DIR
+            sudo chown -R $USER:$USER $APP_DIR
+            cd $APP_DIR
+
+            # Backup current version (keep last 5)
+            if [ -f index.js ]; then
+              mkdir -p backups
+              timestamp=$(date +%Y%m%d_%H%M%S)
+              tar -czf backups/backup_${timestamp}.tar.gz index.js package.json package-lock.json 2>/dev/null || true
+              ls -t backups/backup_*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm
+            fi
+
+            # Extract new version (.env is not in the package, so it is untouched)
+            tar --overwrite -xzf /tmp/deploy.tar.gz -C $APP_DIR
+            rm /tmp/deploy.tar.gz
+
+            # Install production dependencies
+            npm ci --omit=dev
+
+            # First deploy only: create a default .env
+            if [ ! -f .env ]; then
+              echo "PORT=5000" > .env
+              echo "NODE_ENV=production" >> .env
+            fi
+
+            # Start or reload with PM2
+            if pm2 describe $APP_NAME > /dev/null 2>&1; then
+              pm2 reload $APP_NAME --update-env
+            else
+              pm2 start index.js --name $APP_NAME
+            fi
+
+            pm2 save
+          EOF
+
+          rm private_key.pem
+
+      - name: Verify deployment
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          sleep 10
+          for i in 1 2 3; do
+            response=$(curl -s -o /dev/null -w "%{http_code}" http://${EC2_HOST} || echo "000")
+            if [ "$response" -ge 200 ] && [ "$response" -lt 400 ]; then
+              echo "Deployment successful (status $response)"
+              exit 0
+            fi
+            echo "Attempt $i got $response, retrying in 5s..."
+            sleep 5
+          done
+          echo "Deployment verification failed"
+          exit 1
+
+      - name: Rollback on failure
+        if: failure()
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          echo "$SSH_PRIVATE_KEY" > private_key.pem
+          chmod 600 private_key.pem
+
+          ssh -i private_key.pem -o StrictHostKeyChecking=no \
+            ${EC2_USERNAME}@${EC2_HOST} \
+            "APP_DIR=${APP_DIR} APP_NAME=${APP_NAME} bash -s" << 'EOF'
+
+            export NVM_DIR="$HOME/.nvm"
+            [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+
+            cd $APP_DIR
+            latest_backup=$(ls -t backups/backup_*.tar.gz 2>/dev/null | head -1)
+
+            if [ -n "$latest_backup" ]; then
+              tar -xzf "$latest_backup" -C $APP_DIR
+              npm ci --omit=dev
+              pm2 reload $APP_NAME
+              echo "Rolled back to previous version"
+            else
+              echo "No backup found, cannot rollback"
+            fi
+          EOF
+
+          rm private_key.pem
